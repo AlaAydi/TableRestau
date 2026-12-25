@@ -1,27 +1,59 @@
 import { useEffect, useMemo, useState } from 'react'
-import jsPDF from 'jspdf'
-import autoTable from 'jspdf-autotable'
+import { strToU8, zipSync } from 'fflate'
 import './App.css'
 
 type StockItem = {
   id: number
   item: string
   quantity: number
-  unit: string
-  category: string
-  price: number
 }
 
+const itemsStorageKey = 'restaurant-stock-items'
+const dateStorageKey = 'restaurant-transfer-date'
+const destinationStorageKey = 'restaurant-transfer-destination'
+
 const initialItems: StockItem[] = [
-  { id: 1, item: 'bun 4', quantity: 4, unit: 'pcs', category: 'Bakery', price: 0 },
-  { id: 2, item: 'bun 2', quantity: 2, unit: 'pcs', category: 'Bakery', price: 0 },
-  { id: 3, item: 'MOZARILLA(ps)', quantity: 0, unit: 'pcs', category: 'Cheese', price: 0 },
-  { id: 4, item: 'poule de biffe', quantity: 0, unit: 'pcs', category: 'Main', price: 0 },
-  { id: 5, item: 'toast', quantity: 0, unit: 'pcs', category: 'Bakery', price: 0 },
-  { id: 6, item: 'cheasepoule', quantity: 0, unit: 'pcs', category: 'Main', price: 0 },
-  { id: 7, item: 'line presse', quantity: 0, unit: 'pcs', category: 'Other', price: 0 },
-  { id: 8, item: 'mozarella rappe', quantity: 0, unit: 'pcs', category: 'Cheese', price: 0 },
+  { id: 1, item: 'bun 4', quantity: 4 },
+  { id: 2, item: 'bun 2', quantity: 2 },
+  { id: 3, item: 'MOZARILLA(ps)', quantity: 0 },
+  { id: 4, item: 'poule de biffe', quantity: 0 },
+  { id: 5, item: 'toast', quantity: 0 },
+  { id: 6, item: 'cheasepoule', quantity: 0 },
+  { id: 7, item: 'line presse', quantity: 0 },
+  { id: 8, item: 'mozarella rappe', quantity: 0 },
 ]
+
+function getInitialItems(): StockItem[] {
+  const saved = localStorage.getItem(itemsStorageKey)
+  if (!saved) return initialItems
+
+  const parsed: unknown = JSON.parse(saved)
+  if (!Array.isArray(parsed)) return initialItems
+
+  return parsed.filter((item): item is StockItem =>
+    typeof item === 'object'
+    && item !== null
+    && 'id' in item && typeof item.id === 'number'
+    && 'item' in item && typeof item.item === 'string'
+    && 'quantity' in item && typeof item.quantity === 'number',
+  ).map(({ id, item, quantity }) => ({ id, item, quantity }))
+}
+
+function getToday(): string {
+  const today = new Date()
+  const localDate = new Date(today.getTime() - today.getTimezoneOffset() * 60000)
+  return localDate.toISOString().slice(0, 10)
+}
+
+function escapeXml(value: string): string {
+  return value.replace(/[<>&"']/g, (character) => ({
+    '<': '&lt;',
+    '>': '&gt;',
+    '&': '&amp;',
+    '"': '&quot;',
+    "'": '&apos;',
+  })[character] || character)
+}
 
 function PlusIcon() { return <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg> }
 function DownloadIcon() { return <svg viewBox="0 0 24 24"><path d="M12 3v12m0 0 5-5m-5 5-5-5M5 21h14" /></svg> }
@@ -30,30 +62,34 @@ function TrashIcon() { return <svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v
 function SearchIcon() { return <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6" /><path d="m16 16 4 4" /></svg> }
 
 function App() {
-  const [items, setItems] = useState<StockItem[]>(() => {
-    const saved = localStorage.getItem('restaurant-stock-items')
-    return saved ? JSON.parse(saved) : initialItems
-  })
+  const [items, setItems] = useState<StockItem[]>(getInitialItems)
+  const [date, setDate] = useState(() => localStorage.getItem(dateStorageKey) || getToday())
+  const [destination, setDestination] = useState(() => localStorage.getItem(destinationStorageKey) || 'CHILIS LAC')
   const [search, setSearch] = useState('')
   const [editingId, setEditingId] = useState<number | null>(null)
   const [draft, setDraft] = useState<StockItem | null>(null)
 
   useEffect(() => {
-    localStorage.setItem('restaurant-stock-items', JSON.stringify(items))
+    localStorage.setItem(itemsStorageKey, JSON.stringify(items))
   }, [items])
 
+  useEffect(() => {
+    localStorage.setItem(dateStorageKey, date)
+  }, [date])
+
+  useEffect(() => {
+    localStorage.setItem(destinationStorageKey, destination)
+  }, [destination])
+
   const filteredItems = useMemo(() => {
-    const term = search.trim().toLowerCase()
-    return term ? items.filter((item) =>
-      item.item.toLowerCase().includes(term) || item.category.toLowerCase().includes(term)
-    ) : items
+    const term = search.trim().toLocaleLowerCase()
+    return term ? items.filter((item) => item.item.toLocaleLowerCase().includes(term)) : items
   }, [items, search])
 
-  const lowStockCount = items.filter((item) => item.quantity <= 2).length
-  const totalUnits = items.reduce((sum, item) => sum + item.quantity, 0)
+  const totalQuantity = items.reduce((sum, item) => sum + item.quantity, 0)
 
   const startAdd = () => {
-    const newItem: StockItem = { id: Date.now(), item: '', quantity: 0, unit: 'pcs', category: 'Other', price: 0 }
+    const newItem: StockItem = { id: Date.now(), item: '', quantity: 0 }
     setSearch('')
     setItems((current) => [...current, newItem])
     setDraft(newItem)
@@ -68,14 +104,18 @@ function App() {
   const saveDraft = () => {
     if (!draft || !draft.item.trim()) return
     const normalized = { ...draft, item: draft.item.trim() }
-    setItems((current) => current.some((item) => item.id === draft.id)
-      ? current.map((item) => item.id === draft.id ? normalized : item)
-      : [...current, normalized])
+    setItems((current) => current.map((item) => item.id === draft.id ? normalized : item))
     setDraft(null)
     setEditingId(null)
   }
 
-  const deleteItem = (id: number) => setItems((current) => current.filter((item) => item.id !== id))
+  const deleteItem = (id: number) => {
+    setItems((current) => current.filter((item) => item.id !== id))
+    if (editingId === id) {
+      setEditingId(null)
+      setDraft(null)
+    }
+  }
 
   const cancelEdit = () => {
     if (draft && !draft.item.trim()) {
@@ -85,22 +125,64 @@ function App() {
     setDraft(null)
   }
 
-  const exportPdf = () => {
+  const exportPdf = async () => {
+    const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+      import('jspdf'),
+      import('jspdf-autotable'),
+    ])
     const doc = new jsPDF()
+    doc.setTextColor(25, 83, 63)
     doc.setFontSize(18)
-    doc.text('Restaurant Stock Report', 14, 18)
-    doc.setFontSize(10)
-    doc.setTextColor(100)
-    doc.text(`Generated ${new Date().toLocaleDateString()} - ${items.length} items`, 14, 26)
+    doc.text('Bon de transfert', 14, 18)
+    doc.setTextColor(60, 70, 64)
+    doc.setFontSize(11)
+    doc.text(`Date : ${date || '-'}`, 14, 27)
+    doc.text(`Établissement : ${destination.trim() || '-'}`, 14, 34)
     autoTable(doc, {
-      startY: 32,
-      head: [['Item', 'Quantity', 'Unit', 'Category', 'Price']],
-      body: items.map((item) => [item.item, item.quantity, item.unit, item.category, item.price ? `${item.price.toFixed(2)} DT` : '-']),
-      styles: { fontSize: 9, cellPadding: 3 },
+      startY: 42,
+      head: [['Article', 'Quantité']],
+      body: items.map((item) => [item.item, String(item.quantity)]),
+      styles: { fontSize: 10, cellPadding: 4 },
       headStyles: { fillColor: [25, 83, 63] },
       alternateRowStyles: { fillColor: [245, 248, 246] },
+      columnStyles: { 1: { halign: 'center', cellWidth: 42 } },
     })
-    doc.save('restaurant-stock-report.pdf')
+    doc.save(`transfert-${date || getToday()}.pdf`)
+  }
+
+  const exportExcel = () => {
+    const rows = [
+      ['Bon de transfert'],
+      ['Date', date],
+      ['Établissement', destination.trim()],
+      [],
+      ['Article', 'Quantité'],
+      ...items.map((item) => [item.item, item.quantity]),
+    ]
+    const columnName = (index: number) => String.fromCharCode(65 + index)
+    const sheetRows = rows.map((row, rowIndex) => {
+      const cells = row.map((value, columnIndex) => {
+        const reference = `${columnName(columnIndex)}${rowIndex + 1}`
+        return typeof value === 'number'
+          ? `<c r="${reference}"><v>${value}</v></c>`
+          : `<c r="${reference}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(value)}</t></is></c>`
+      }).join('')
+      return `<row r="${rowIndex + 1}">${cells}</row>`
+    }).join('')
+    const files = {
+      '[Content_Types].xml': strToU8('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'),
+      '_rels/.rels': strToU8('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'),
+      'xl/workbook.xml': strToU8('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Transfert" sheetId="1" r:id="rId1"/></sheets></workbook>'),
+      'xl/_rels/workbook.xml.rels': strToU8('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'),
+      'xl/worksheets/sheet1.xml': strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="1" width="36" customWidth="1"/><col min="2" max="2" width="16" customWidth="1"/></cols><sheetData>${sheetRows}</sheetData></worksheet>`),
+    }
+    const file = new Blob([zipSync(files)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+    const downloadUrl = URL.createObjectURL(file)
+    const link = document.createElement('a')
+    link.href = downloadUrl
+    link.download = `transfert-${date || getToday()}.xlsx`
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000)
   }
 
   return (
@@ -108,58 +190,63 @@ function App() {
       <header className="topbar">
         <div className="brand">
           <div className="brand-mark">R</div>
-          <div><strong>RestoStock</strong><span>Inventory management</span></div>
+          <div><strong>RestoStock</strong><span>Gestion des transferts</span></div>
         </div>
         <div className="header-actions">
-          <button className="button button-secondary" type="button" onClick={exportPdf}><DownloadIcon /><span>Export PDF</span></button>
-          <button className="button button-primary" type="button" onClick={startAdd}><PlusIcon /><span>Add item</span></button>
+          <button className="button button-secondary" type="button" onClick={exportPdf}><DownloadIcon /><span>Exporter PDF</span></button>
+          <button className="button button-secondary" type="button" onClick={exportExcel}><DownloadIcon /><span>Exporter Excel</span></button>
+          <button className="button button-primary" type="button" onClick={startAdd}><PlusIcon /><span>Ajouter un article</span></button>
         </div>
       </header>
 
       <section className="content">
         <div className="page-heading">
-          <div><p className="eyebrow">STOCK OVERVIEW</p><h1>Restaurant inventory</h1></div>
-          <div className="stats">
-            <div className="stat"><span>Items</span><strong>{items.length}</strong></div>
-            <div className="stat"><span>Total units</span><strong>{totalUnits}</strong></div>
-            <div className="stat stat-alert"><span>Low stock</span><strong>{lowStockCount}</strong></div>
+          <div><p className="eyebrow">GESTION DE STOCK</p><h1>Bon de transfert</h1></div>
+          <div className="summary">
+            <span>{items.length} {items.length > 1 ? 'articles' : 'article'}</span>
+            <strong>{totalQuantity} <small>unités au total</small></strong>
           </div>
         </div>
 
         <section className="table-card">
+          <div className="transfer-heading">
+            <label className="transfer-field">
+              <span>Date du transfert</span>
+              <input aria-label="Date du transfert" type="date" value={date} onChange={(event) => setDate(event.target.value)} />
+            </label>
+            <label className="destination-field">
+              <span>Établissement</span>
+              <input aria-label="Établissement" value={destination} onChange={(event) => setDestination(event.target.value)} placeholder="Nom de l’établissement" />
+            </label>
+          </div>
+
           <div className="table-toolbar">
-            <div><h2>Stock list</h2><p>{filteredItems.length} of {items.length} items</p></div>
-            <label className="search"><SearchIcon /><input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search items..." /></label>
+            <div><h2>Articles transférés</h2><p>{filteredItems.length} sur {items.length} articles</p></div>
+            <label className="search"><SearchIcon /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Rechercher un article..." /></label>
           </div>
 
           <div className="table-wrap">
             <table>
-              <thead><tr><th>Item</th><th>Quantity</th><th>Unit</th><th>Category</th><th>Price</th><th className="actions-heading">Actions</th></tr></thead>
+              <thead><tr><th>Article</th><th>Quantité</th><th className="actions-heading">Actions</th></tr></thead>
               <tbody>
                 {filteredItems.map((item) => (
                   <tr key={item.id} className={editingId === item.id ? 'editing-row' : ''}>
                     {editingId === item.id && draft ? (
                       <>
-                        <td data-label="Item"><input className="cell-input" value={draft.item} onChange={(e) => setDraft({ ...draft, item: e.target.value })} aria-label="Item name" /></td>
-                        <td data-label="Quantity"><input className="cell-input number-input" type="number" min="0" value={draft.quantity} onChange={(e) => setDraft({ ...draft, quantity: Math.max(0, Number(e.target.value)) })} aria-label="Quantity" /></td>
-                        <td data-label="Unit"><input className="cell-input" value={draft.unit} onChange={(e) => setDraft({ ...draft, unit: e.target.value })} aria-label="Unit" /></td>
-                        <td data-label="Category"><input className="cell-input" value={draft.category} onChange={(e) => setDraft({ ...draft, category: e.target.value })} aria-label="Category" /></td>
-                        <td data-label="Price"><input className="cell-input number-input" type="number" min="0" step="0.01" value={draft.price} onChange={(e) => setDraft({ ...draft, price: Math.max(0, Number(e.target.value)) })} aria-label="Price" /></td>
+                        <td data-label="Article"><input className="cell-input" autoFocus value={draft.item} onChange={(event) => setDraft({ ...draft, item: event.target.value })} aria-label="Nom de l’article" /></td>
+                        <td data-label="Quantité"><input className="cell-input number-input" type="number" min="0" step="1" value={draft.quantity} onChange={(event) => setDraft({ ...draft, quantity: Math.max(0, Math.floor(Number(event.target.value))) })} aria-label="Quantité" /></td>
                         <td className="row-actions" data-label="Actions">
-                          <button className="text-action save" type="button" onClick={saveDraft} disabled={!draft.item.trim()}>Save</button>
-                          <button className="text-action cancel" type="button" onClick={cancelEdit}>Cancel</button>
+                          <button className="text-action save" type="button" onClick={saveDraft} disabled={!draft.item.trim()}>Enregistrer</button>
+                          <button className="text-action cancel" type="button" onClick={cancelEdit}>Annuler</button>
                         </td>
                       </>
                     ) : (
                       <>
-                        <td data-label="Item"><strong className="item-name">{item.item}</strong></td>
-                        <td data-label="Quantity"><span className={`quantity ${item.quantity <= 2 ? 'low' : ''}`}>{item.quantity}</span></td>
-                        <td data-label="Unit">{item.unit}</td>
-                        <td data-label="Category"><span className="category-pill">{item.category}</span></td>
-                        <td data-label="Price">{item.price ? `${item.price.toFixed(2)} DT` : '-'}</td>
+                        <td data-label="Article"><strong className="item-name">{item.item}</strong></td>
+                        <td data-label="Quantité"><span className="quantity">{item.quantity}</span></td>
                         <td className="row-actions" data-label="Actions">
-                          <button className="icon-button" type="button" onClick={() => startEdit(item)} aria-label={`Edit ${item.item}`}><EditIcon /></button>
-                          <button className="icon-button danger" type="button" onClick={() => deleteItem(item.id)} aria-label={`Delete ${item.item}`}><TrashIcon /></button>
+                          <button className="icon-button" type="button" onClick={() => startEdit(item)} aria-label={`Modifier ${item.item}`}><EditIcon /></button>
+                          <button className="icon-button danger" type="button" onClick={() => deleteItem(item.id)} aria-label={`Supprimer ${item.item}`}><TrashIcon /></button>
                         </td>
                       </>
                     )}
@@ -167,9 +254,10 @@ function App() {
                 ))}
               </tbody>
             </table>
-            {filteredItems.length === 0 && <div className="empty-state"><strong>No items found</strong><span>Try another search or add a new item.</span></div>}
+            {filteredItems.length === 0 && <div className="empty-state"><strong>Aucun article trouvé</strong><span>Essayez une autre recherche ou ajoutez un article.</span></div>}
           </div>
         </section>
+        <p className="privacy-note">Les modifications sont enregistrées automatiquement sur cet appareil.</p>
       </section>
     </main>
   )
